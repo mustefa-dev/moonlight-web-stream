@@ -25,6 +25,7 @@ use crate::{
         WebRtcHandler,
         audio::AudioChannel,
         control::{ControlChannel, ControlChannelEvent},
+        join::Room,
         microphone::{MicChannel, MicChannelEvent},
         video::{VideoChannel, VideoChannelEvent},
     },
@@ -41,6 +42,7 @@ pub async fn webrtc_loop(
     mut on_data_channel: mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
     mut on_track: mpsc::UnboundedReceiver<Arc<dyn TrackRemote>>,
     handler: &WebRtcHandler,
+    mut room: Room,
 ) -> Result<(), AppError> {
     info!("started main webrtc loop");
 
@@ -102,6 +104,7 @@ pub async fn webrtc_loop(
 
                 match event {
                     MoonlightStreamEvent::Audio(AudioStreamEvent::OnFrame(frame)) => {
+                        room.audio(&frame);
                         if !matches!(peer_state, RTCPeerConnectionState::Connected) {
                             continue;
                         }
@@ -115,6 +118,12 @@ pub async fn webrtc_loop(
                         }
                     }
                     MoonlightStreamEvent::Video(VideoStreamEvent::OnFrame(frame)) => {
+                        let frame = Arc::new(frame);
+                        if room.video(&frame)
+                            && let Err(err) = stream.send_raw(ControlPacket::RequestIdr)
+                        {
+                            warn!(error = %err, "failed to send idr for a guest");
+                        }
                         if !matches!(peer_state, RTCPeerConnectionState::Connected) {
                             continue;
                         }
@@ -122,6 +131,9 @@ pub async fn webrtc_loop(
                         video_channel.on_frame(frame);
                     }
                     MoonlightStreamEvent::Control(ControlStreamEvent::Packet(packet)) => {
+                        if !room.server_packet(&packet) {
+                            continue;
+                        }
                         if let ControlPacket::ServerTermination { reason } = &packet {
                             info!(?reason, "relaying host termination to browser");
                             control_channel.send(packet);
@@ -145,6 +157,17 @@ pub async fn webrtc_loop(
                         control_channel.send(packet);
                     }
                     _ => {}
+                }
+            }
+            Some(message) = room.from_guests.recv() => {
+                let (packets, idr) = room.handle(message);
+                for packet in packets {
+                    if let Err(err) = stream.send_raw(packet) {
+                        warn!(error = %err, "failed to relay guest input");
+                    }
+                }
+                if idr && let Err(err) = stream.send_raw(ControlPacket::RequestIdr) {
+                    warn!(error = %err, "failed to send idr for a guest");
                 }
             }
             result = video_channel.drive() => {
@@ -189,7 +212,8 @@ pub async fn webrtc_loop(
 
                         continue;
                     }
-                    ControlChannelEvent::Packet(packet) => {
+                    ControlChannelEvent::Packet(mut packet) => {
+                        room.host_input(&mut packet);
                         if let Err(err) = stream.send_raw(packet) {
                             warn!(error = %err, "failed to relay webrtc client packet to server");
                         }

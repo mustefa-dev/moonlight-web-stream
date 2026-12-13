@@ -26,6 +26,7 @@ impl Stream {
         app: &App,
         owner: &AuthenticatedUser,
         event_sender: Sender<ExternalStreamEvent>,
+        guest: bool,
     ) -> Result<Self, AppError> {
         app.insert_stream(|id| {
             let app_ref = app.new_ref();
@@ -65,10 +66,15 @@ impl Stream {
                     id,
                     owner: owner.deref().clone(),
                     event_sender,
+                    guest,
                 }),
             }
         })
         .await
+    }
+
+    pub fn is_guest(&self) -> bool {
+        self.inner.guest
     }
 
     pub fn id(&self) -> StreamId {
@@ -115,4 +121,5 @@ pub(crate) struct StreamInner {
     pub(crate) id: StreamId,
     pub(crate) owner: User,
     pub(crate) event_sender: Sender<ExternalStreamEvent>,
+    pub(crate) guest: bool,
 }

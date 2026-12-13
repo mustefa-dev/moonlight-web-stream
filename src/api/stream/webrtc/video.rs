@@ -53,7 +53,7 @@ pub enum VideoChannelEvent {
 }
 
 enum Message {
-    Frame(OwnedVideoFrame),
+    Frame(Arc<OwnedVideoFrame>),
     HdrMetadata(Option<SunshineHdrMetadata>),
 }
 
@@ -185,7 +185,7 @@ impl VideoChannel {
                         }
                         Message::Frame(frame) => frame,
                     };
-                    let frame = frame.as_ref();
+                    let frame = frame.as_ref().as_ref();
 
                     let timestamp =
                         (frame.metadata.timestamp.as_millis() * clock_rate as u128 / 1000) as u32;
@@ -305,7 +305,7 @@ impl VideoChannel {
         Ok(())
     }
 
-    pub fn on_frame(&mut self, frame: OwnedVideoFrame) {
+    pub fn on_frame(&mut self, frame: Arc<OwnedVideoFrame>) {
         match &mut self.state {
             State::SelectVideoFormat | State::Panic => {
                 panic!("VideoChannel is in an invalid state")

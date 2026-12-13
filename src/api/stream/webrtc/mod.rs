@@ -73,6 +73,7 @@ mod convert;
 mod ext_color_space;
 mod forward_interceptor;
 mod ice_servers;
+mod join;
 mod microphone;
 mod stream;
 mod video;
@@ -326,10 +327,23 @@ pub async fn webrtc_post(
 
     setting_engine = setting_engine.with_network_types(vec![NetworkType::Udp4]);
 
+    let key = (host_id.0, app_id.0);
+    let room = if req.headers().contains_key(join::JOIN_HEADER) {
+        let Some(room) = join::find(key) else {
+            return Ok(HttpResponse::Conflict().finish());
+        };
+        Some(room)
+    } else {
+        None
+    };
+
     // Create video
     let mut video_channel = VideoChannel::new(
         &offer_sdp,
-        session.preferred_codecs.unwrap_or(VideoFormats::all()),
+        match &room {
+            Some(room) => room.video_setup.format.into_formats(),
+            None => session.preferred_codecs.unwrap_or(VideoFormats::all()),
+        },
     )?;
 
     // Create media engine
@@ -360,7 +374,7 @@ pub async fn webrtc_post(
         let mut valid_port = None;
 
         // Try to bind a udp socket to see if the port is available
-        for port in min..=max {
+        for port in join::port_order(min, max, join::next_port_turn()) {
             let addr = SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), port);
 
             if UdpSocket::bind(addr).await.is_ok() {
@@ -428,6 +442,44 @@ pub async fn webrtc_post(
 
         peer.close().await?;
         return Err(err.into());
+    }
+
+    if let Some(room) = room {
+        let audio_channel = AudioChannel::new_track(room.audio_config.clone(), &*peer).await?;
+        video_channel
+            .on_video_format_selected(room.video_setup, &*peer)
+            .await?;
+        let control_channel = ControlChannel::new(&*peer).await?;
+        let answer = peer.create_answer(None).await?;
+        peer.set_local_description(answer).await?;
+        let answer = answer_sdp(&peer, &handler, room.app_title.clone(), false).await?;
+        let stream_id = register_stream(&app, &user, &peer, &handler, true).await?;
+        let guest = join::next_guest_id();
+        spawn({
+            let peer = peer.clone();
+            let handler = handler.clone();
+            async move {
+                if let Err(err) = join::guest_loop(
+                    guest,
+                    room.to_host,
+                    peer,
+                    audio_channel,
+                    video_channel,
+                    control_channel,
+                    on_data_channel,
+                    handler.clone(),
+                )
+                .await
+                {
+                    error!(error = %err, "guest loop errored");
+                }
+                handler
+                    .on_connection_state_change(RTCPeerConnectionState::Closed)
+                    .await;
+            }
+            .instrument(debug_span!("guest loop", guest))
+        });
+        return Ok(created(&app, stream_id, answer));
     }
 
     info!("querying client for supported video and audio codecs");
@@ -540,7 +592,8 @@ pub async fn webrtc_post(
     let host_features = moonlight_stream.host_features();
 
     // Add audio and video track forwarding
-    let audio_channel = match AudioChannel::new_track(&moonlight_stream, &*peer).await {
+    let audio_channel = match AudioChannel::new_track(moonlight_stream.audio_setup(), &*peer).await
+    {
         Ok(value) => value,
         Err(err) => {
             error!(error = %err, "failed to add audio track to webrtc peer");
@@ -575,6 +628,13 @@ pub async fn webrtc_post(
 
     info!("configured server webrtc peer, waiting for ice gathering to complete");
 
+    let room = join::open(
+        key,
+        moonlight_stream.video_setup(),
+        moonlight_stream.audio_setup(),
+        app_title.clone(),
+    );
+
     // Complete negotiation
     let answer = peer.create_answer(None).await?;
 
@@ -602,6 +662,7 @@ pub async fn webrtc_post(
                 on_data_channel,
                 on_track,
                 &handler,
+                room,
             )
             .await
             {
@@ -622,7 +683,18 @@ pub async fn webrtc_post(
         .instrument(debug_span!("moonlight stream"))
     });
 
-    // Wait for ice gathering to complete or 10 seconds to pass
+    let answer = answer_sdp(&peer, &handler, app_title, host_features.microphone).await?;
+    let stream_id = register_stream(&app, &user, &peer, &handler, false).await?;
+
+    Ok(created(&app, stream_id, answer))
+}
+
+async fn answer_sdp(
+    peer: &Arc<dyn PeerConnection>,
+    handler: &WebRtcHandler,
+    app_name: Option<String>,
+    microphone: bool,
+) -> Result<String, AppError> {
     select! {
         _ = handler.on_ice_gathering_finished.notified() => {},
         _ = sleep(Duration::from_secs(4)) => {
@@ -630,18 +702,14 @@ pub async fn webrtc_post(
         }
     }
 
-    // Use the local description with video and audio tracks, control channel and all ice candidates included
-    let answer = peer
-        .local_description()
-        .await
-        .expect("web_post: peer.local_description()");
-
-    // Append additional data to the response
+    let Some(answer) = peer.local_description().await else {
+        return Err(AppError::StreamClosed);
+    };
     let mut answer_sdp =
         Session::parse(answer.sdp.as_bytes()).expect("failed to get parse sdp answer");
     let additional_answer = WebRTCSessionAnswer {
-        app_name: app_title,
-        microphone: host_features.microphone,
+        app_name,
+        microphone,
     };
     additional_answer.apply(&mut answer_sdp);
 
@@ -649,13 +717,30 @@ pub async fn webrtc_post(
     answer_sdp
         .write(&mut answer)
         .expect("failed to write sdp answer");
-    let answer = String::from_utf8_lossy(&answer).to_string();
-
     info!("sending answer to client");
+    Ok(String::from_utf8_lossy(&answer).to_string())
+}
 
-    // Add stream to the list of streams
+fn created(app: &App, stream_id: StreamId, answer: String) -> HttpResponse {
+    let path_prefix = &app.config().web_server.url_path_prefix;
+    HttpResponse::Created()
+        .insert_header((
+            "Location",
+            format!("{path_prefix}/api/host/stream/webrtc/{}", stream_id.0),
+        ))
+        .content_type("application/sdp")
+        .body(answer)
+}
+
+async fn register_stream(
+    app: &App,
+    user: &AuthenticatedUser,
+    peer: &Arc<dyn PeerConnection>,
+    handler: &Arc<WebRtcHandler>,
+    guest: bool,
+) -> Result<StreamId, AppError> {
     let (event_sender, mut event_receiver) = mpsc::channel(20);
-    let stream = match Stream::new(&app, &user, event_sender).await {
+    let stream = match Stream::new(app, user, event_sender, guest).await {
         Ok(value) => value,
         Err(err) => {
             // TODO: cleanup the stream
@@ -727,18 +812,7 @@ pub async fn webrtc_post(
         .instrument(debug_span!("external event handler", stream_id = ?stream_id))
     });
 
-    debug!(answer = ?answer, "sending answer to client");
-
-    let mut response = HttpResponse::Created();
-
-    // Set location
-    let path_prefix = &app.config().web_server.url_path_prefix;
-    response.insert_header((
-        "Location",
-        format!("{path_prefix}/api/host/stream/webrtc/{}", stream_id.0),
-    ));
-
-    Ok(response.content_type("application/sdp").body(answer))
+    Ok(stream_id)
 }
 
 #[patch("/{stream_id}")]
@@ -752,6 +826,9 @@ pub async fn webrtc_patch(
     let stream_id = StreamId(stream_id.into_inner());
 
     let stream = app.stream_by_id(stream_id).await?;
+    if request.headers().contains_key(join::JOIN_HEADER) && !stream.is_guest() {
+        return Err(AppError::Forbidden);
+    }
 
     match request.headers().get(header::CONTENT_TYPE) {
         Some(x)
@@ -788,10 +865,14 @@ pub async fn webrtc_delete(
     app: Data<App>,
     mut user: AuthenticatedUser,
     stream_id: Path<u32>,
+    request: HttpRequest,
 ) -> Result<HttpResponse, AppError> {
     let stream_id = StreamId(stream_id.into_inner());
 
     let stream = app.stream_by_id(stream_id).await?;
+    if request.headers().contains_key(join::JOIN_HEADER) && !stream.is_guest() {
+        return Err(AppError::Forbidden);
+    }
 
     stream
         .send_event(&mut user, ExternalStreamEvent::Stop)
