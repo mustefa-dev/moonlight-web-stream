@@ -2,7 +2,7 @@
 
 This is moonlight-web-stream 3.0.2 by MrCreativ3001, changed on 2026-12-14 and published under the same licence (GPL-3.0-or-later).
 
-A request carrying the `x-cg-join` header joins the running session instead of starting one. The guest receives the same video and sound, and may send only controller input, on controller numbers 4 to 15. Each new connection starts on the next UDP port.
+A request carrying the `x-cg-join` header joins the running session instead of starting one. The guest receives the same video and sound, and may send only controller input, on controller numbers 4 to 15. Every guest is given their own numbers, so up to three guests can play on one session. An `x-cg-places` header lowers that limit, a guest whose connection drops has their buttons released, and their place can be taken over while they are gone. Each new connection starts on the next UDP port.
 
 Build for Windows:
 

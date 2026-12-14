@@ -30,6 +30,7 @@ use crate::{
 };
 
 pub const JOIN_HEADER: &str = "x-cg-join";
+pub const PLACES_HEADER: &str = "x-cg-places";
 const FIRST_GUEST_PAD: u8 = 4;
 const MAX_GUESTS: usize = 3;
 const GUEST_QUEUE: usize = 256;
@@ -44,6 +45,13 @@ pub enum FromGuest {
     Joined {
         id: u32,
         media: mpsc::Sender<ToGuest>,
+        places: usize,
+    },
+    Stalled {
+        id: u32,
+    },
+    Resumed {
+        id: u32,
     },
     Input {
         id: u32,
@@ -120,6 +128,8 @@ pub fn next_guest_id() -> u32 {
 struct Guest {
     media: mpsc::Sender<ToGuest>,
     pads: ActiveGamepads,
+    numbers: HashMap<u8, u8>,
+    stalled: bool,
 }
 
 pub struct Room {
@@ -156,10 +166,19 @@ impl Room {
 
     pub fn handle(&mut self, message: FromGuest) -> (Vec<ControlPacket>, bool) {
         match message {
-            FromGuest::Joined { id, media } => {
-                if self.guests.len() >= MAX_GUESTS {
-                    warn!(guest = id, "too many guests");
-                    return (Vec::new(), false);
+            FromGuest::Joined { id, media, places } => {
+                let mut packets = Vec::new();
+                if self.guests.len() >= places.min(MAX_GUESTS) {
+                    let Some(gone) = self
+                        .guests
+                        .iter()
+                        .find(|(_, guest)| guest.stalled)
+                        .map(|(id, _)| *id)
+                    else {
+                        warn!(guest = id, "the game is full");
+                        return (Vec::new(), false);
+                    };
+                    packets = self.drop_guest(gone);
                 }
                 info!(guest = id, "guest joined the stream");
                 self.guests.insert(
@@ -167,39 +186,101 @@ impl Room {
                     Guest {
                         media,
                         pads: ActiveGamepads::empty(),
+                        numbers: HashMap::new(),
+                        stalled: false,
                     },
                 );
-                (Vec::new(), true)
+                (packets, true)
             }
-            FromGuest::Input { id, mut packet } => {
+            FromGuest::Stalled { id } => {
                 let Some(guest) = self.guests.get_mut(&id) else {
                     return (Vec::new(), false);
                 };
-                if !guest_may_send(&packet) {
+                guest.stalled = true;
+                let pads = guest.pads;
+                (self.centred(pads, self.all_pads()), false)
+            }
+            FromGuest::Resumed { id } => {
+                if let Some(guest) = self.guests.get_mut(&id) {
+                    guest.stalled = false;
+                }
+                (Vec::new(), false)
+            }
+            FromGuest::Input { id, mut packet } => {
+                if !self.guests.contains_key(&id) || !guest_may_send(&packet) {
                     return (Vec::new(), false);
                 }
-                track_pads(&mut guest.pads, &packet);
+                if !self.renumber(id, &mut packet) {
+                    return (Vec::new(), false);
+                }
                 set_mask(&mut packet, self.all_pads());
                 (vec![packet], false)
             }
             FromGuest::NeedIdr => (Vec::new(), true),
-            FromGuest::Left { id } => {
-                let Some(guest) = self.guests.remove(&id) else {
-                    return (Vec::new(), false);
-                };
-                info!(guest = id, "guest left the stream");
-                (self.release(guest.pads), false)
-            }
+            FromGuest::Left { id } => (self.drop_guest(id), false),
         }
     }
 
-    fn release(&self, pads: ActiveGamepads) -> Vec<ControlPacket> {
-        let remaining = self.all_pads();
+    fn free_number(&self) -> Option<u8> {
+        let taken = self.all_pads();
+        (FIRST_GUEST_PAD..16).find(|number| {
+            ActiveGamepads::from_id(*number).is_some_and(|pad| !taken.contains(pad))
+                && !self
+                    .guests
+                    .values()
+                    .any(|guest| guest.numbers.values().any(|used| used == number))
+        })
+    }
+
+    fn renumber(&mut self, id: u32, packet: &mut ControlPacket) -> bool {
+        let Some(theirs) = guest_number(packet) else {
+            return false;
+        };
+        let stays = match packet {
+            ControlPacket::ControllerState {
+                active_gamepad_mask,
+                ..
+            } => {
+                ActiveGamepads::from_id(theirs).is_some_and(|pad| active_gamepad_mask.contains(pad))
+            }
+            _ => true,
+        };
+        let known = self
+            .guests
+            .get(&id)
+            .and_then(|guest| guest.numbers.get(&theirs).copied());
+        let Some(ours) = known.or_else(|| if stays { self.free_number() } else { None }) else {
+            return false;
+        };
+        let Some(guest) = self.guests.get_mut(&id) else {
+            return false;
+        };
+        if let Some(pad) = ActiveGamepads::from_id(ours) {
+            guest.pads.set(pad, stays);
+        }
+        if stays {
+            guest.numbers.insert(theirs, ours);
+        } else {
+            guest.numbers.remove(&theirs);
+        }
+        set_number(packet, ours);
+        true
+    }
+
+    fn drop_guest(&mut self, id: u32) -> Vec<ControlPacket> {
+        let Some(guest) = self.guests.remove(&id) else {
+            return Vec::new();
+        };
+        info!(guest = id, "guest left the stream");
+        self.centred(guest.pads, self.all_pads())
+    }
+
+    fn centred(&self, pads: ActiveGamepads, plugged: ActiveGamepads) -> Vec<ControlPacket> {
         (0..16u8)
             .filter(|number| ActiveGamepads::from_id(*number).is_some_and(|pad| pads.contains(pad)))
             .map(|number| {
                 ControlPacket::controller_state(
-                    remaining,
+                    plugged,
                     number as i16,
                     ControllerButtons::empty(),
                     0.0,
@@ -231,29 +312,55 @@ impl Room {
     }
 
     pub fn server_packet(&mut self, packet: &ControlPacket) -> bool {
-        let (for_host, for_guests) = match packet {
+        match packet {
             ControlPacket::ControllerRumbleData {
                 controller_number, ..
             }
             | ControlPacket::ControllerRumbleTriggers {
                 controller_number, ..
             } => {
-                let guest = *controller_number >= FIRST_GUEST_PAD as u16;
-                (!guest, guest)
+                if *controller_number < FIRST_GUEST_PAD as u16 {
+                    return true;
+                }
+                for guest in self.guests.values() {
+                    let theirs = guest
+                        .numbers
+                        .iter()
+                        .find(|(_, ours)| **ours as u16 == *controller_number);
+                    if let Some((theirs, _)) = theirs {
+                        let _ = guest
+                            .media
+                            .try_send(ToGuest::Control(rumble_for(packet, *theirs)));
+                    }
+                }
+                false
             }
-            ControlPacket::HdrMode { .. } | ControlPacket::ServerTermination { .. } => (true, true),
-            _ => (true, false),
-        };
-        if for_guests {
-            for guest in self.guests.values() {
-                let _ = guest.media.try_send(ToGuest::Control(packet.clone()));
+            ControlPacket::HdrMode { .. } | ControlPacket::ServerTermination { .. } => {
+                for guest in self.guests.values() {
+                    let _ = guest.media.try_send(ToGuest::Control(packet.clone()));
+                }
+                true
             }
+            _ => true,
         }
-        for_host
     }
 }
 
-fn guest_may_send(packet: &ControlPacket) -> bool {
+fn rumble_for(packet: &ControlPacket, number: u8) -> ControlPacket {
+    let mut copy = packet.clone();
+    if let ControlPacket::ControllerRumbleData {
+        controller_number, ..
+    }
+    | ControlPacket::ControllerRumbleTriggers {
+        controller_number, ..
+    } = &mut copy
+    {
+        *controller_number = number as u16;
+    }
+    copy
+}
+
+fn guest_number(packet: &ControlPacket) -> Option<u8> {
     match packet {
         ControlPacket::ControllerArrival {
             controller_number, ..
@@ -266,12 +373,37 @@ fn guest_may_send(packet: &ControlPacket) -> bool {
         }
         | ControlPacket::ControllerTouch {
             controller_number, ..
-        } => (FIRST_GUEST_PAD..16).contains(controller_number),
+        } => Some(*controller_number),
         ControlPacket::ControllerState {
             controller_number, ..
-        } => (FIRST_GUEST_PAD as i16..16).contains(controller_number),
-        _ => false,
+        } => u8::try_from(*controller_number).ok(),
+        _ => None,
     }
+}
+
+fn set_number(packet: &mut ControlPacket, number: u8) {
+    match packet {
+        ControlPacket::ControllerArrival {
+            controller_number, ..
+        }
+        | ControlPacket::ControllerBattery {
+            controller_number, ..
+        }
+        | ControlPacket::ControllerMotion {
+            controller_number, ..
+        }
+        | ControlPacket::ControllerTouch {
+            controller_number, ..
+        } => *controller_number = number,
+        ControlPacket::ControllerState {
+            controller_number, ..
+        } => *controller_number = number as i16,
+        _ => {}
+    }
+}
+
+fn guest_may_send(packet: &ControlPacket) -> bool {
+    guest_number(packet).is_some_and(|number| (FIRST_GUEST_PAD..16).contains(&number))
 }
 
 fn track_pads(pads: &mut ActiveGamepads, packet: &ControlPacket) {
@@ -316,24 +448,37 @@ pub async fn guest_loop(
     mut control_channel: ControlChannel,
     mut on_data_channel: mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
     handler: Arc<WebRtcHandler>,
+    places: usize,
 ) -> Result<(), AppError> {
     let (media_sender, mut media) = mpsc::channel(GUEST_QUEUE);
     let mut joined = false;
     let mut media_sender = Some(media_sender);
     let mut tick = interval(Duration::from_secs(1));
+    let mut stalled = false;
 
     let result = loop {
         let peer_state = { *handler.peer_state.lock().expect("lock peer state") };
         match peer_state {
             RTCPeerConnectionState::Connected => {
+                if stalled {
+                    stalled = false;
+                    let _ = to_host.send(FromGuest::Resumed { id });
+                }
                 if !joined && let Some(media) = media_sender.take() {
                     joined = true;
-                    if to_host.send(FromGuest::Joined { id, media }).is_err() {
+                    if to_host
+                        .send(FromGuest::Joined { id, media, places })
+                        .is_err()
+                    {
                         break Ok(());
                     }
                 }
             }
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => break Ok(()),
+            RTCPeerConnectionState::Disconnected if joined && !stalled => {
+                stalled = true;
+                let _ = to_host.send(FromGuest::Stalled { id });
+            }
             _ => {}
         }
         if to_host.is_closed() {
@@ -411,7 +556,11 @@ mod tests {
 
     fn join(room: &mut Room, id: u32) -> mpsc::Receiver<ToGuest> {
         let (media, receiver) = mpsc::channel(4);
-        room.handle(FromGuest::Joined { id, media });
+        room.handle(FromGuest::Joined {
+            id,
+            media,
+            places: MAX_GUESTS,
+        });
         receiver
     }
 
@@ -522,16 +671,147 @@ mod tests {
         for id in 0..MAX_GUESTS as u32 {
             let (media, receiver) = mpsc::channel(1);
             kept.push(receiver);
-            assert!(room.handle(FromGuest::Joined { id, media }).1);
+            assert!(
+                room.handle(FromGuest::Joined {
+                    id,
+                    media,
+                    places: MAX_GUESTS
+                })
+                .1
+            );
         }
         let (media, _receiver) = mpsc::channel(1);
-        assert!(!room.handle(FromGuest::Joined { id: 99, media }).1);
+        assert!(
+            !room
+                .handle(FromGuest::Joined {
+                    id: 99,
+                    media,
+                    places: MAX_GUESTS
+                })
+                .1
+        );
+    }
+
+    fn send(room: &mut Room, id: u32, packet: ControlPacket) -> Vec<ControlPacket> {
+        room.handle(FromGuest::Input { id, packet }).0
+    }
+
+    fn number_of(packet: &ControlPacket) -> i16 {
+        match packet {
+            ControlPacket::ControllerState {
+                controller_number, ..
+            } => *controller_number,
+            _ => panic!("not a controller state"),
+        }
+    }
+
+    #[test]
+    fn three_friends_who_all_say_four_get_their_own_controllers() {
+        let mut room = room();
+        let _one = join(&mut room, 1);
+        let _two = join(&mut room, 2);
+        let _three = join(&mut room, 3);
+        let mut host = state(0, &[0]);
+        room.host_input(&mut host);
+
+        let numbers: Vec<i16> = [1, 2, 3]
+            .into_iter()
+            .map(|id| number_of(&send(&mut room, id, state(4, &[4]))[0]))
+            .collect();
+
+        assert_eq!(numbers, vec![4, 5, 6]);
+        let again = send(&mut room, 2, state(4, &[4]));
+        assert_eq!(number_of(&again[0]), 5);
+        assert_eq!(mask_of(&again[0]), pads(&[0, 4, 5, 6]));
+    }
+
+    #[test]
+    fn a_number_freed_by_one_friend_is_used_again() {
+        let mut room = room();
+        let _one = join(&mut room, 1);
+        let _two = join(&mut room, 2);
+        send(&mut room, 1, state(4, &[4]));
+        send(&mut room, 2, state(4, &[4]));
+
+        let removed = send(&mut room, 1, state(4, &[]));
+        assert_eq!(number_of(&removed[0]), 4);
+        assert_eq!(mask_of(&removed[0]), pads(&[5]));
+
+        let _three = join(&mut room, 3);
+        assert_eq!(number_of(&send(&mut room, 3, state(4, &[4]))[0]), 4);
+    }
+
+    #[test]
+    fn vibration_reaches_the_second_friend_with_their_own_number() {
+        let mut room = room();
+        let mut one = join(&mut room, 1);
+        let mut two = join(&mut room, 2);
+        send(&mut room, 1, state(4, &[4]));
+        send(&mut room, 2, state(4, &[4]));
+
+        room.server_packet(&ControlPacket::ControllerRumbleData {
+            unused: 0,
+            controller_number: 5,
+            low_frequency: 1,
+            high_frequency: 1,
+        });
+
+        assert!(one.try_recv().is_err());
+        assert!(matches!(
+            two.try_recv(),
+            Ok(ToGuest::Control(ControlPacket::ControllerRumbleData {
+                controller_number: 4,
+                ..
+            }))
+        ));
+    }
+
+    fn enter(room: &mut Room, id: u32, places: usize) -> (bool, mpsc::Receiver<ToGuest>) {
+        let (media, receiver) = mpsc::channel(4);
+        let joined = room.handle(FromGuest::Joined { id, media, places }).1;
+        (joined, receiver)
+    }
+
+    #[test]
+    fn a_two_player_game_takes_one_friend() {
+        let mut room = room();
+        let (first, _one) = enter(&mut room, 1, 1);
+        let (second, _two) = enter(&mut room, 2, 1);
+        assert!(first);
+        assert!(!second);
+    }
+
+    #[test]
+    fn a_dropped_friend_lets_go_of_the_buttons_but_keeps_the_controller() {
+        let mut room = room();
+        let _one = join(&mut room, 1);
+        send(&mut room, 1, state(4, &[4]));
+
+        let packets = room.handle(FromGuest::Stalled { id: 1 }).0;
+
+        assert_eq!(packets.len(), 1);
+        assert_eq!(number_of(&packets[0]), 4);
+        assert_eq!(mask_of(&packets[0]), pads(&[4]));
+    }
+
+    #[test]
+    fn a_friend_who_reloads_takes_over_their_dropped_place() {
+        let mut room = room();
+        let (_, _one) = enter(&mut room, 1, 1);
+        send(&mut room, 1, state(4, &[4]));
+        room.handle(FromGuest::Stalled { id: 1 });
+
+        let (joined, _two) = enter(&mut room, 2, 1);
+
+        assert!(joined);
+        assert_eq!(number_of(&send(&mut room, 2, state(4, &[4]))[0]), 4);
     }
 
     #[test]
     fn vibration_goes_to_the_owner_of_the_controller() {
         let mut room = room();
         let mut guest = join(&mut room, 1);
+        send(&mut room, 1, state(4, &[4]));
         let rumble = |controller_number| ControlPacket::ControllerRumbleData {
             unused: 0,
             controller_number,

@@ -328,6 +328,12 @@ pub async fn webrtc_post(
     setting_engine = setting_engine.with_network_types(vec![NetworkType::Udp4]);
 
     let key = (host_id.0, app_id.0);
+    let places = req
+        .headers()
+        .get(join::PLACES_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(3);
     let room = if req.headers().contains_key(join::JOIN_HEADER) {
         let Some(room) = join::find(key) else {
             return Ok(HttpResponse::Conflict().finish());
@@ -468,6 +474,7 @@ pub async fn webrtc_post(
                     control_channel,
                     on_data_channel,
                     handler.clone(),
+                    places,
                 )
                 .await
                 {
