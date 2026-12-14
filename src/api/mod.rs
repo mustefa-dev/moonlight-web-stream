@@ -19,7 +19,8 @@ use crate::api::{
     stream::{
         web_socket::web_socket_stream,
         webrtc::{
-            webrtc_delete, webrtc_get, webrtc_middleware, webrtc_options, webrtc_patch, webrtc_post,
+            join::kick_guests, webrtc_delete, webrtc_get, webrtc_middleware, webrtc_options,
+            webrtc_patch, webrtc_post,
         },
     },
     user::{
@@ -96,6 +97,10 @@ pub fn api_service() -> impl HttpServiceFactory {
         .service(services![
             // -- Web Socket Stream
             web_socket_stream,
+        ])
+        .service(services![
+            // -- Friends
+            kick_guests,
         ])
         .service(
             // -- WebRTC Stream

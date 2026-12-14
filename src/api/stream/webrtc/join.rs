@@ -2,9 +2,10 @@ use std::{
     collections::HashMap,
     future::pending,
     sync::{Arc, LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use actix_web::{HttpResponse, post, web::Query};
 use bytes::Bytes;
 use moonlight_common::stream::{
     audio::{AudioFrame, OpusMultistreamConfig},
@@ -12,6 +13,7 @@ use moonlight_common::stream::{
     proto::{control::packet::ControlPacket, video::frame::OwnedVideoFrame},
     video::VideoSetup,
 };
+use serde::Deserialize;
 use tokio::{select, sync::mpsc, time::interval};
 use tracing::{debug, info, warn};
 use webrtc::{
@@ -26,7 +28,7 @@ use crate::{
         control::{ControlChannel, ControlChannelEvent},
         video::{VideoChannel, VideoChannelEvent},
     },
-    app::AppError,
+    app::{AppError, host::HostId, user::AuthenticatedUser},
 };
 
 pub const JOIN_HEADER: &str = "x-cg-join";
@@ -34,6 +36,8 @@ pub const PLACES_HEADER: &str = "x-cg-places";
 const FIRST_GUEST_PAD: u8 = 4;
 const MAX_GUESTS: usize = 3;
 const GUEST_QUEUE: usize = 256;
+const MAX_PADS: u32 = 4;
+const REFRESH_GAP: Duration = Duration::from_secs(2);
 
 pub enum ToGuest {
     Video(Arc<OwnedVideoFrame>),
@@ -58,6 +62,7 @@ pub enum FromGuest {
         packet: ControlPacket,
     },
     NeedIdr,
+    Kick,
     Left {
         id: u32,
     },
@@ -96,6 +101,7 @@ pub fn open(
         from_guests,
         guests: HashMap::new(),
         host_pads: ActiveGamepads::empty(),
+        refreshed: None,
     }
 }
 
@@ -138,6 +144,7 @@ pub struct Room {
     pub from_guests: mpsc::UnboundedReceiver<FromGuest>,
     guests: HashMap<u32, Guest>,
     host_pads: ActiveGamepads,
+    refreshed: Option<Instant>,
 }
 
 impl Drop for Room {
@@ -216,13 +223,24 @@ impl Room {
                 set_mask(&mut packet, self.all_pads());
                 (vec![packet], false)
             }
-            FromGuest::NeedIdr => (Vec::new(), true),
+            FromGuest::NeedIdr => (Vec::new(), self.may_refresh()),
+            FromGuest::Kick => {
+                let everyone: Vec<u32> = self.guests.keys().copied().collect();
+                let packets = everyone
+                    .into_iter()
+                    .flat_map(|id| self.drop_guest(id))
+                    .collect();
+                (packets, false)
+            }
             FromGuest::Left { id } => (self.drop_guest(id), false),
         }
     }
 
     fn free_number(&self) -> Option<u8> {
         let taken = self.all_pads();
+        if taken.bits().count_ones() >= MAX_PADS {
+            return None;
+        }
         (FIRST_GUEST_PAD..16).find(|number| {
             ActiveGamepads::from_id(*number).is_some_and(|pad| !taken.contains(pad))
                 && !self
@@ -299,7 +317,15 @@ impl Room {
         for guest in self.guests.values() {
             lost |= guest.media.try_send(ToGuest::Video(frame.clone())).is_err();
         }
-        lost
+        lost && self.may_refresh()
+    }
+
+    fn may_refresh(&mut self) -> bool {
+        if self.refreshed.is_some_and(|at| at.elapsed() < REFRESH_GAP) {
+            return false;
+        }
+        self.refreshed = Some(Instant::now());
+        true
     }
 
     pub fn audio(&mut self, frame: &AudioFrame<Bytes>) {
@@ -438,8 +464,29 @@ fn set_mask(packet: &mut ControlPacket, mask: ActiveGamepads) {
     }
 }
 
+#[derive(Deserialize)]
+pub struct KickQuery {
+    host_id: u32,
+    app_id: u32,
+}
+
+#[post("/host/kick")]
+pub async fn kick_guests(
+    mut user: AuthenticatedUser,
+    query: Query<KickQuery>,
+) -> Result<HttpResponse, AppError> {
+    user.host(HostId(query.host_id)).await?;
+    Ok(match find((query.host_id, query.app_id)) {
+        Some(room) => {
+            let _ = room.to_host.send(FromGuest::Kick);
+            HttpResponse::NoContent().finish()
+        }
+        None => HttpResponse::NotFound().finish(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn guest_loop(
+pub(super) async fn guest_loop(
     id: u32,
     to_host: mpsc::UnboundedSender<FromGuest>,
     peer: Arc<dyn PeerConnection>,
@@ -551,6 +598,7 @@ mod tests {
             from_guests,
             guests: HashMap::new(),
             host_pads: ActiveGamepads::empty(),
+            refreshed: None,
         }
     }
 
@@ -805,6 +853,43 @@ mod tests {
 
         assert!(joined);
         assert_eq!(number_of(&send(&mut room, 2, state(4, &[4]))[0]), 4);
+    }
+
+    #[test]
+    fn there_are_never_more_than_four_controllers() {
+        let mut room = room();
+        let _one = join(&mut room, 1);
+        let _two = join(&mut room, 2);
+        for number in 0..3 {
+            room.host_input(&mut state(number, &[0, 1, 2]));
+        }
+
+        assert_eq!(send(&mut room, 1, state(4, &[4])).len(), 1);
+        assert!(send(&mut room, 2, state(4, &[4])).is_empty());
+    }
+
+    #[test]
+    fn removing_friends_drops_all_of_them() {
+        let mut room = room();
+        let mut one = join(&mut room, 1);
+        let _two = join(&mut room, 2);
+        send(&mut room, 1, state(4, &[4]));
+        send(&mut room, 2, state(4, &[4]));
+
+        let packets = room.handle(FromGuest::Kick).0;
+
+        assert_eq!(packets.len(), 2);
+        assert!(matches!(
+            one.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn a_weak_friend_cannot_ask_for_new_pictures_all_the_time() {
+        let mut room = room();
+        assert!(room.handle(FromGuest::NeedIdr).1);
+        assert!(!room.handle(FromGuest::NeedIdr).1);
     }
 
     #[test]

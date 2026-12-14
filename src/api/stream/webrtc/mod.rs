@@ -73,7 +73,7 @@ mod convert;
 mod ext_color_space;
 mod forward_interceptor;
 mod ice_servers;
-mod join;
+pub mod join;
 mod microphone;
 mod stream;
 mod video;
