@@ -33,6 +33,7 @@ use crate::{
 
 pub const JOIN_HEADER: &str = "x-cg-join";
 pub const PLACES_HEADER: &str = "x-cg-places";
+pub const FRIEND_HEADER: &str = "x-cg-friend";
 const FIRST_GUEST_PAD: u8 = 4;
 const MAX_GUESTS: usize = 3;
 const GUEST_QUEUE: usize = 256;
@@ -50,6 +51,7 @@ pub enum FromGuest {
         id: u32,
         media: mpsc::Sender<ToGuest>,
         places: usize,
+        friend: String,
     },
     Stalled {
         id: u32,
@@ -62,7 +64,9 @@ pub enum FromGuest {
         packet: ControlPacket,
     },
     NeedIdr,
-    Kick,
+    Kick {
+        friend: Option<String>,
+    },
     Left {
         id: u32,
     },
@@ -136,6 +140,7 @@ struct Guest {
     pads: ActiveGamepads,
     numbers: HashMap<u8, u8>,
     stalled: bool,
+    friend: String,
 }
 
 pub struct Room {
@@ -173,7 +178,12 @@ impl Room {
 
     pub fn handle(&mut self, message: FromGuest) -> (Vec<ControlPacket>, bool) {
         match message {
-            FromGuest::Joined { id, media, places } => {
+            FromGuest::Joined {
+                id,
+                media,
+                places,
+                friend,
+            } => {
                 let mut packets = Vec::new();
                 if self.guests.len() >= places.min(MAX_GUESTS) {
                     let Some(gone) = self
@@ -195,6 +205,7 @@ impl Room {
                         pads: ActiveGamepads::empty(),
                         numbers: HashMap::new(),
                         stalled: false,
+                        friend,
                     },
                 );
                 (packets, true)
@@ -224,9 +235,14 @@ impl Room {
                 (vec![packet], false)
             }
             FromGuest::NeedIdr => (Vec::new(), self.may_refresh()),
-            FromGuest::Kick => {
-                let everyone: Vec<u32> = self.guests.keys().copied().collect();
-                let packets = everyone
+            FromGuest::Kick { friend } => {
+                let chosen: Vec<u32> = self
+                    .guests
+                    .iter()
+                    .filter(|(_, guest)| friend.as_ref().is_none_or(|one| *one == guest.friend))
+                    .map(|(id, _)| *id)
+                    .collect();
+                let packets = chosen
                     .into_iter()
                     .flat_map(|id| self.drop_guest(id))
                     .collect();
@@ -468,6 +484,7 @@ fn set_mask(packet: &mut ControlPacket, mask: ActiveGamepads) {
 pub struct KickQuery {
     host_id: u32,
     app_id: u32,
+    friend: Option<String>,
 }
 
 #[post("/host/kick")]
@@ -478,7 +495,9 @@ pub async fn kick_guests(
     user.host(HostId(query.host_id)).await?;
     Ok(match find((query.host_id, query.app_id)) {
         Some(room) => {
-            let _ = room.to_host.send(FromGuest::Kick);
+            let _ = room.to_host.send(FromGuest::Kick {
+                friend: query.friend.clone(),
+            });
             HttpResponse::NoContent().finish()
         }
         None => HttpResponse::NotFound().finish(),
@@ -496,12 +515,14 @@ pub(super) async fn guest_loop(
     mut on_data_channel: mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
     handler: Arc<WebRtcHandler>,
     places: usize,
+    friend: String,
 ) -> Result<(), AppError> {
     let (media_sender, mut media) = mpsc::channel(GUEST_QUEUE);
     let mut joined = false;
     let mut media_sender = Some(media_sender);
     let mut tick = interval(Duration::from_secs(1));
     let mut stalled = false;
+    let mut friend = Some(friend);
 
     let result = loop {
         let peer_state = { *handler.peer_state.lock().expect("lock peer state") };
@@ -514,7 +535,12 @@ pub(super) async fn guest_loop(
                 if !joined && let Some(media) = media_sender.take() {
                     joined = true;
                     if to_host
-                        .send(FromGuest::Joined { id, media, places })
+                        .send(FromGuest::Joined {
+                            id,
+                            media,
+                            places,
+                            friend: friend.take().unwrap_or_default(),
+                        })
                         .is_err()
                     {
                         break Ok(());
@@ -608,6 +634,7 @@ mod tests {
             id,
             media,
             places: MAX_GUESTS,
+            friend: String::new(),
         });
         receiver
     }
@@ -723,7 +750,8 @@ mod tests {
                 room.handle(FromGuest::Joined {
                     id,
                     media,
-                    places: MAX_GUESTS
+                    places: MAX_GUESTS,
+                    friend: String::new()
                 })
                 .1
             );
@@ -734,7 +762,8 @@ mod tests {
                 .handle(FromGuest::Joined {
                     id: 99,
                     media,
-                    places: MAX_GUESTS
+                    places: MAX_GUESTS,
+                    friend: String::new()
                 })
                 .1
         );
@@ -816,7 +845,14 @@ mod tests {
 
     fn enter(room: &mut Room, id: u32, places: usize) -> (bool, mpsc::Receiver<ToGuest>) {
         let (media, receiver) = mpsc::channel(4);
-        let joined = room.handle(FromGuest::Joined { id, media, places }).1;
+        let joined = room
+            .handle(FromGuest::Joined {
+                id,
+                media,
+                places,
+                friend: format!("friend-{id}"),
+            })
+            .1;
         (joined, receiver)
     }
 
@@ -876,12 +912,37 @@ mod tests {
         send(&mut room, 1, state(4, &[4]));
         send(&mut room, 2, state(4, &[4]));
 
-        let packets = room.handle(FromGuest::Kick).0;
+        let packets = room.handle(FromGuest::Kick { friend: None }).0;
 
         assert_eq!(packets.len(), 2);
         assert!(matches!(
             one.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn removing_one_friend_leaves_the_others() {
+        let mut room = room();
+        let (_, mut one) = enter(&mut room, 1, 3);
+        let (_, mut two) = enter(&mut room, 2, 3);
+        send(&mut room, 1, state(4, &[4]));
+        send(&mut room, 2, state(4, &[4]));
+
+        let packets = room
+            .handle(FromGuest::Kick {
+                friend: Some("friend-1".into()),
+            })
+            .0;
+
+        assert_eq!(packets.len(), 1);
+        assert!(matches!(
+            one.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(matches!(
+            two.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
         ));
     }
 

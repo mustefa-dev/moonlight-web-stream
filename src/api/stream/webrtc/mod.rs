@@ -72,6 +72,7 @@ mod control;
 mod convert;
 mod ext_color_space;
 mod forward_interceptor;
+mod guard;
 mod ice_servers;
 pub mod join;
 mod microphone;
@@ -334,6 +335,13 @@ pub async fn webrtc_post(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(3);
+    let friend = req
+        .headers()
+        .get(join::FRIEND_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let guard_keys = req.headers().contains_key(guard::GUARD_HEADER);
     let room = if req.headers().contains_key(join::JOIN_HEADER) {
         let Some(room) = join::find(key) else {
             return Ok(HttpResponse::Conflict().finish());
@@ -475,6 +483,7 @@ pub async fn webrtc_post(
                     on_data_channel,
                     handler.clone(),
                     places,
+                    friend,
                 )
                 .await
                 {
@@ -670,6 +679,7 @@ pub async fn webrtc_post(
                 on_track,
                 &handler,
                 room,
+                guard::KeyGuard::new(guard_keys),
             )
             .await
             {

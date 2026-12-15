@@ -20,6 +20,7 @@ use webrtc::{
     peer_connection::{PeerConnection, RTCPeerConnectionState},
 };
 
+use crate::api::stream::webrtc::guard::KeyGuard;
 use crate::{
     api::stream::webrtc::{
         WebRtcHandler,
@@ -43,6 +44,7 @@ pub async fn webrtc_loop(
     mut on_track: mpsc::UnboundedReceiver<Arc<dyn TrackRemote>>,
     handler: &WebRtcHandler,
     mut room: Room,
+    mut guard: KeyGuard,
 ) -> Result<(), AppError> {
     info!("started main webrtc loop");
 
@@ -199,12 +201,16 @@ pub async fn webrtc_loop(
 
                         // Find newly pressed keys
                         for changed_key in (keys & !last_key_states).pressed_iter() {
-                            send_key_change(&mut stream, modifiers, changed_key, KeyAction::Down);
+                            if guard.allows(changed_key, KeyAction::Down, modifiers) {
+                                send_key_change(&mut stream, modifiers, changed_key, KeyAction::Down);
+                            }
                         }
 
                         // Find newly released keys
                         for changed_key in (last_key_states & !keys).pressed_iter() {
-                            send_key_change(&mut stream, modifiers, changed_key, KeyAction::Up);
+                            if guard.allows(changed_key, KeyAction::Up, modifiers) {
+                                send_key_change(&mut stream, modifiers, changed_key, KeyAction::Up);
+                            }
                         }
 
                         // Update last keys
@@ -213,6 +219,11 @@ pub async fn webrtc_loop(
                         continue;
                     }
                     ControlChannelEvent::Packet(mut packet) => {
+                        if let ControlPacket::Keyboard { action, key_code, modifiers, .. } = &packet
+                            && !guard.allows(*key_code, *action, *modifiers)
+                        {
+                            continue;
+                        }
                         room.host_input(&mut packet);
                         if let Err(err) = stream.send_raw(packet) {
                             warn!(error = %err, "failed to relay webrtc client packet to server");
